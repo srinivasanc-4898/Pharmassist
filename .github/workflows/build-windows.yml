@@ -1,0 +1,84 @@
+name: Build Windows app
+
+# Builds PharmAssist.exe and the installer on a real Windows machine, then runs
+# the app's built-in end-to-end self-test INSIDE the packaged .exe. A green run
+# means the shipped program starts, opens every screen, bills a sale (with the
+# invoice PDF) and restores a backup on Windows.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Unit tests
+        run: pytest -q
+
+      - name: Self-test from source
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python main.py --self-test --report selftest-source.json
+
+      - name: Build PharmAssist.exe (PyInstaller)
+        run: pyinstaller --noconfirm build.spec
+
+      - name: Self-test the packaged .exe
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          # PharmAssist.exe is a windowed app, so wait for it explicitly.
+          $p = Start-Process -FilePath "dist\PharmAssist\PharmAssist.exe" `
+                 -ArgumentList "--self-test","--report","$PWD\selftest-exe.json" `
+                 -Wait -PassThru
+          Get-Content selftest-exe.json
+          if ($p.ExitCode -ne 0) { throw "Packaged self-test failed (exit $($p.ExitCode))" }
+
+      - name: Self-test with the real Windows display plugin
+        shell: pwsh
+        run: |
+          # Same test without the offscreen override, as a pharmacy PC runs it.
+          $p = Start-Process -FilePath "dist\PharmAssist\PharmAssist.exe" `
+                 -ArgumentList "--self-test","--report","$PWD\selftest-exe-windows.json" `
+                 -Wait -PassThru -Environment @{ QT_QPA_PLATFORM = "windows" }
+          Get-Content selftest-exe-windows.json
+          if ($p.ExitCode -ne 0) { throw "Self-test on the Windows platform plugin failed (exit $($p.ExitCode))" }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $version = python -c "import db; print(db.Database.APP_VERSION)"
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+            $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+          iscc "/DAppVersion=$version" installer\PharmAssist.iss
+
+      - name: Zip portable build
+        shell: pwsh
+        run: Compress-Archive -Path dist\PharmAssist\* -DestinationPath PharmAssist-portable-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PharmAssist-windows
+          path: |
+            installer/Output/*.exe
+            PharmAssist-portable-windows.zip
+            selftest-*.json
+          if-no-files-found: error
