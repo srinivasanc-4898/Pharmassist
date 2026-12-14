@@ -19,7 +19,7 @@ import csv
 from datetime import datetime, timedelta, date
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QTabWidget, QDateEdit, QFileDialog, QMessageBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QTabWidget, QDateEdit, QFileDialog, QMessageBox, QDialog,
 )
 from PySide6.QtCore import QDate, Qt, Signal
 
@@ -316,6 +316,9 @@ class ReorderTab(_ReportTab):
                          intro="Medicines at or below minimum stock, or with batches expiring soon, with a suggested "
                                "order quantity based on the last 30 days of sales.")
         self.table.fit_columns({1: 90, 2: 90, 3: 120, 4: 130, 5: 140})
+        self.extra_actions.insertWidget(self.extra_actions.count() - 1,
+                                        button("Create purchase orders", "primary", "box",
+                                               lambda: PurchaseOrderDialog(self, self.db).exec()))
 
     def run(self):
         rows = self.db.reorder_suggestions()
@@ -328,6 +331,147 @@ class ReorderTab(_ReportTab):
             colors=[{1: Colors.DANGER} if (r["current_stock"] or 0) <= 0 else {} for r in rows],
             aligns={1: RIGHT, 2: RIGHT, 3: RIGHT, 5: RIGHT})
         self.set_summary([("To reorder", str(len(rows)))])
+
+
+class ProfitTab(_ReportTab):
+    """2.2: what the pharmacy actually earned. Sales without GST minus what
+    that stock cost (purchase price after the supplier's discount), net of
+    returns. Bills of stock entered without a purchase price are shown
+    separately instead of counting as 100% profit."""
+
+    def __init__(self, owner):
+        super().__init__(owner, ["Date", "Bills", "Sales (no GST)", "Cost", "Gross profit", "Margin"],
+                         stretch_col=0, date_default="This month", export_name="profit.csv",
+                         empty="No sales in this period.",
+                         intro="Gross profit = sales without GST \u2212 what the stock cost you, after returns. "
+                               "Rent, salaries and other expenses aren't included.")
+        from ui.components import SegmentedControl
+        self.view = SegmentedControl(["By day", "By medicine"], "By day")
+        self.view.changed.connect(lambda _v: self.run())
+        self.extra_actions.insertWidget(1, self.view)
+        self.table.fit_columns({1: 80, 2: 140, 3: 120, 4: 130, 5: 90})
+        self.warning = Callout("warning", None, "")
+        self.layout().insertWidget(2, self.warning)
+        self.warning.hide()
+
+    def run(self):
+        d_from, d_to = self.dates.range()
+        days = self.db.profit_report(d_from, d_to)
+        sales = sum(r["sales"] for r in days)
+        cost = sum(r["cost"] for r in days)
+        profit = sum(r["profit"] for r in days)
+        no_cost = sum(r["no_cost_sales"] for r in days)
+        costed = sales - no_cost
+        self.set_summary([("Sales (no GST)", fmt_money(sales)), ("Cost of stock sold", fmt_money(cost)),
+                          ("Gross profit", fmt_money(profit)),
+                          ("Margin", f"{profit / costed * 100:.1f}%" if costed > 0 else "-")])
+        if no_cost > 0.5:
+            self.warning.set_text(f"{fmt_money(no_cost)} of sales came from stock entered without a purchase price, "
+                                  f"so its profit can't be worked out and is left out above. Add purchase prices in "
+                                  f"Inventory \u2192 Edit batch.")
+            self.warning.show()
+        else:
+            self.warning.hide()
+        if self.view.value() == "By day":
+            self._set_headers(["Date", "Bills", "Sales (no GST)", "Cost", "Gross profit", "Margin"])
+            self.table.set_rows(
+                [[fmt_date(r["date"]), str(r["bills"]), fmt_number(r["sales"]), fmt_number(r["cost"]),
+                  fmt_number(r["profit"]), f"{r['margin_pct']:.1f}%" if r["margin_pct"] is not None else "-"]
+                 for r in reversed(days)],
+                sort_values=[{0: r["date"], 1: r["bills"], 2: r["sales"], 3: r["cost"], 4: r["profit"],
+                              5: r["margin_pct"] or 0} for r in reversed(days)],
+                colors=[{4: Colors.DANGER} if r["profit"] < 0 else {} for r in reversed(days)],
+                aligns={c: RIGHT for c in range(1, 6)})
+        else:
+            rows = self.db.profit_by_medicine(d_from, d_to)
+            self._set_headers(["Medicine", "Units", "Sales (no GST)", "Cost", "Gross profit", "Margin"])
+            out = []
+            for r in rows:
+                margin = (f"{r['profit'] / r['sales'] * 100:.1f}%" if r["profit"] is not None and r["sales"]
+                          and not r["uncosted_lines"] else ("no cost" if r["cost"] is None else "part"))
+                out.append([r["medicine_name"], str(r["qty"]), fmt_number(r["sales"] or 0),
+                            fmt_number(r["cost"]) if r["cost"] is not None else "-",
+                            fmt_number(r["profit"]) if r["profit"] is not None else "-", margin])
+            self.table.set_rows(out, sort_values=[{1: r["qty"], 2: r["sales"] or 0, 3: r["cost"] or 0,
+                                                   4: r["profit"] or 0} for r in rows],
+                                colors=[{4: Colors.DANGER} if (r["profit"] or 0) < 0 else {} for r in rows],
+                                aligns={c: RIGHT for c in range(1, 6)})
+
+    def _set_headers(self, headers):
+        for i, h in enumerate(headers):
+            item = self.table.horizontalHeaderItem(i)
+            if item:
+                item.setText(h)
+
+
+class PurchaseOrderDialog(QDialog):
+    """Turns the reorder list into one purchase order per supplier, ready to
+    send on WhatsApp or copy (2.2)."""
+
+    def __init__(self, parent, db):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QPlainTextEdit, QComboBox
+        self.db = db
+        self.setWindowTitle("Purchase orders")
+        self.resize(720, 620)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(label("Purchase orders", "h2"))
+        lay.addWidget(label("One order per supplier, from the medicines each one last supplied. Edit the text if "
+                            "you like, then send it on WhatsApp or copy it.", "muted", wrap=True))
+        self.groups = db.purchase_order_lines()
+        self.supplier = QComboBox()
+        for name, g in self.groups.items():
+            self.supplier.addItem(f"{name}  ({len(g['lines'])} item{'s' if len(g['lines']) != 1 else ''})", name)
+        self.supplier.currentIndexChanged.connect(self._show)
+        lay.addWidget(self.supplier)
+        self.text = QPlainTextEdit()
+        lay.addWidget(self.text, 1)
+        row = QHBoxLayout()
+        self.phone_note = label("", "caption", wrap=True)
+        row.addWidget(self.phone_note, 1)
+        row.addWidget(button("Copy", None, None, self._copy))
+        self.wa_btn = button("Send on WhatsApp", "primary", "download", self._whatsapp)
+        row.addWidget(self.wa_btn)
+        row.addWidget(button("Close", "ghost", None, self.accept))
+        lay.addLayout(row)
+        if not self.groups:
+            self.text.setPlainText("Nothing needs reordering right now.")
+            self.wa_btn.setEnabled(False)
+        self._show()
+
+    def _current(self):
+        name = self.supplier.currentData()
+        return name, self.groups.get(name)
+
+    def _show(self, *_):
+        name, g = self._current()
+        if not g:
+            return
+        self.text.setPlainText(self.db.purchase_order_text(name, g["lines"]))
+        phone = (g["supplier"] or {}).get("phone") if g["supplier"] else None
+        self.wa_btn.setEnabled(True)
+        self.phone_note.setText(f"WhatsApp to {phone}" if phone else
+                                "No phone number saved for this supplier: WhatsApp will ask you to pick the chat. "
+                                "Add the number in Suppliers.")
+
+    def _copy(self):
+        from PySide6.QtGui import QGuiApplication
+        QGuiApplication.clipboard().setText(self.text.toPlainText())
+        toast(self, "Order copied")
+
+    def _whatsapp(self):
+        from urllib.parse import quote
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from ui.customers_widget import whatsapp_url
+        name, g = self._current()
+        phone = (g["supplier"] or {}).get("phone") if g and g["supplier"] else None
+        url = whatsapp_url(phone, self.text.toPlainText()) if phone else None
+        url = url or f"https://wa.me/?text={quote(self.text.toPlainText())}"
+        QDesktopServices.openUrl(QUrl(url))
+        self.db.log_activity(CurrentUser.id(), "PURCHASE_ORDER_SENT", name)
 
 
 class AbcTab(_ReportTab):
@@ -651,7 +795,8 @@ class ReportsWidget(QWidget):
         stock = all_ or CurrentUser.can("reports_stock")
         sales = all_ or CurrentUser.can("reports_daily_sales")
         spec = [
-            ("Sales", SalesTab, sales), ("Day-end", DayEndTab, all_), ("GST summary", GstSummaryTab, all_),
+            ("Sales", SalesTab, sales), ("Profit", ProfitTab, all_), ("Day-end", DayEndTab, all_),
+            ("GST summary", GstSummaryTab, all_),
             ("GST by HSN", GstTab, all_), ("Returns", ReturnsTab, all_),
             ("Voided", VoidedTab, all_), ("Stock value", StockTab, stock), ("Reorder", ReorderTab, stock),
             ("Near expiry", NearExpiryTab, stock),

@@ -195,7 +195,12 @@ class DashboardWidget(QWidget):
 
         alert_days = int(self.db.setting("expiry_alert_days", 90) or 90)
         today = self.db.today_sales_summary()
-        self.card_today_sales.set_value(fmt_money(today["total"]), f"{today['cnt']} bill(s) today")
+        sub = f"{today['cnt']} bill(s) today"
+        if CurrentUser.can("reports_all") and today["cnt"]:
+            p = self.db.today_profit()
+            if p["margin_pct"] is not None:
+                sub += f" \u00b7 profit {fmt_money(p['profit'])} ({p['margin_pct']:.0f}%)"
+        self.card_today_sales.set_value(fmt_money(today["total"]), sub)
         in_stock = self.db.medicines_in_stock_count()
         self.card_in_stock.set_value(fmt_number(in_stock, 0), "with sellable stock")
         low = self.db.low_stock_medicines()
@@ -249,6 +254,14 @@ class DashboardWidget(QWidget):
                        else f"Last backup file is {(datetime.now() - at).days} days old \u2014 save a fresh one")
                 item = QListWidgetItem(icons.icon("backup", Colors.WARNING, 16), txt)
                 item.setToolTip(txt)
+                item.setData(Qt.UserRole, ("backup", None))
+                self.attention_list.insertItem(0, item)
+            from utils.backup import mirror_status
+            folder, _ok, err = mirror_status(self.db)
+            if folder and err:
+                txt = f"Second backup copy failed ({err.split(': ', 1)[-1][:60]}) \u2014 check the USB drive or folder"
+                item = QListWidgetItem(icons.icon("backup", Colors.DANGER, 16), txt)
+                item.setToolTip(err)
                 item.setData(Qt.UserRole, ("backup", None))
                 self.attention_list.insertItem(0, item)
         if self.attention_list.count() == 0:

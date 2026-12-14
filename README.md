@@ -5,6 +5,16 @@ FIFO batch selection, stock entry, inventory with expiry alerts, and
 sales/stock/GST reports — built in Python (PySide6 + SQLite + ReportLab),
 packaged to a Windows `.exe` via PyInstaller.
 
+## PharmAssist 2.2
+
+2.2 comes from a full assessment with a year of a busy pharmacy's data: the
+Customers screen (46 s) and refill check (1.9 s) are now instant, and it adds a
+**Profit** report, an **automatic second backup copy** (USB / cloud folder), a
+damaged-database check at startup, a **lock screen** that keeps an unsaved bill
+(instead of signing out), **purchase orders on WhatsApp** from the reorder list
+and MRP-change alerts. See [docs/RELEASE_NOTES_2.1.md](docs/RELEASE_NOTES_2.1.md).
+219 automated tests pass.
+
 ## PharmAssist 2.1 (formerly MedBill Pro)
 
 2.1 renames the product, fixes the taskbar icon, and adds: admin password

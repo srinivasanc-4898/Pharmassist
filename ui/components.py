@@ -255,6 +255,9 @@ class Callout(QFrame):
         fg = STATUS_STYLES.get(tone, STATUS_STYLES["info"])[0]
         icon_name = icon_name or {"warning": "alert", "danger": "alert", "primary": "info"}.get(tone, "info")
         ic = IconLabel(icon_name, fg, 18)
+        self._icon = ic
+        self._icon_explicit = icon_name if icon_name != {"warning": "alert", "danger": "alert",
+                                                         "primary": "info"}.get(tone, "info") else None
         lay.addWidget(ic, 0, Qt.AlignTop)
         col = QVBoxLayout()
         col.setSpacing(2)
@@ -272,6 +275,22 @@ class Callout(QFrame):
 
     def set_text(self, text):
         self.text_label.setText(text)
+
+    def set_tone(self, tone):
+        """Change colour, icon and title colour together (2.2: the backup
+        status kept a warning icon after turning green)."""
+        self.setProperty("tone", tone)
+        fg = STATUS_STYLES.get(tone, STATUS_STYLES["info"])[0]
+        name = self._icon_explicit or {"warning": "alert", "danger": "alert", "primary": "check"}.get(tone, "info")
+        lay = self.layout()
+        new = IconLabel(name, fg, 18)
+        lay.replaceWidget(self._icon, new)
+        self._icon.deleteLater()
+        self._icon = new
+        if self.title_label is not None:
+            self.title_label.setStyleSheet(f"font-weight: 700; color: {fg}; border: none;")
+        self.style().unpolish(self)
+        self.style().polish(self)
 
 
 class PageHeader(QWidget):

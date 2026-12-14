@@ -92,6 +92,7 @@ class Database:
     # can't add columns to an existing database, so they're added here --
     # this is what lets a 1.x / 2.0 database open in 2.1 with no manual step.
     MIGRATIONS = [
+        ("batches", "trade_discount", "REAL DEFAULT 0"),      # 2.1.1: supplier's discount % on this batch
         ("settings", "round_off", "INTEGER DEFAULT 1"),
         ("settings", "cashier_max_discount", "REAL DEFAULT 10"),
         ("settings", "upi_id", "TEXT"),
@@ -112,6 +113,7 @@ class Database:
         ("purchases", "cancelled", "INTEGER DEFAULT 0"),
         ("purchases", "cancel_reason", "TEXT"),
         ("purchases", "cancelled_at", "TEXT"),
+        ("settings", "auto_lock_minutes", "INTEGER DEFAULT 15"),   # 2.2: 0 = never lock
     ]
 
     def _apply_schema(self):
@@ -121,6 +123,8 @@ class Database:
             cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        # indexes on columns that only exist after the migrations above
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_doctor ON sales(doctor_id)")
         self.conn.commit()
 
     def close(self):
@@ -402,7 +406,7 @@ class Database:
             # 2.1
             "round_off", "cashier_max_discount", "upi_id", "language", "auto_print", "printer_name",
             "loyalty_enabled", "loyalty_rupees_per_point", "loyalty_point_value", "loyalty_min_redeem",
-            "near_expiry_days",
+            "near_expiry_days", "auto_lock_minutes",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -918,6 +922,7 @@ class Database:
         in the first place. Without this, loading NLEM would flood this
         report with hundreds of suggestions for medicines nobody stocks.
         """
+        sales_window_days = int(sales_window_days)   # only ever a number in the SQL below
         return self.query(
             f"""
             WITH stock AS (
@@ -1000,6 +1005,7 @@ class Database:
         return result
 
     def monthly_sales_trend(self, months=6):
+        months = int(months)   # only ever a number in the SQL below
         return self.query(
             f"""SELECT strftime('%Y-%m', created_at) AS month,
                        SUM(grand_total) AS revenue, COUNT(*) AS bill_count
@@ -1236,7 +1242,8 @@ class Database:
                         generic_name="", hsn_code="", gst_rate=12.0, schedule_type="OTC",
                         box_number="", batch_number="", manufacturer="", supplier="",
                         manufacture_date=None, purchase_price=0.0, selling_price=0.0, mrp=0.0,
-                        top_up_existing_batch=False, user_id=None, source="desktop"):
+                        top_up_existing_batch=False, user_id=None, source="desktop",
+                        discount_pct=None, trade_discount_pct=0.0, update_schedule=False):
         """
         Records stock received, as ONE atomic unit: creates the medicine if
         it doesn't exist yet, creates the batch (or tops up an existing one
@@ -1250,6 +1257,16 @@ class Database:
         prices, selling price above MRP, typing an existing medicine's name
         (which used to create a duplicate medicine), and re-using a batch
         number that already exists for that medicine.
+
+        2.1.1 discounts:
+          discount_pct        customer discount % billing applies to this
+                              medicine by default (medicines.discount_allowed).
+                              None = leave the medicine's current discount.
+          trade_discount_pct  the supplier's discount % on the purchase price;
+                              the batch's purchase_price is stored net of it,
+                              so margins and stock value use the real cost.
+        update_schedule=True also changes an existing medicine's schedule
+        (bulk import uses it when the sheet has a Schedule column).
 
         Returns dict(medicine_id, batch_id, created_medicine, topped_up).
         Raises ValueError with a message suitable for showing to the user.
@@ -1293,6 +1310,16 @@ class Database:
             raise ValueError("Enter a selling price or MRP -- otherwise this stock would bill at 0.")
         if schedule_type not in self.SCHEDULE_TYPES:
             raise ValueError(f"Unknown schedule type {schedule_type!r}.")
+        try:
+            trade_discount_pct = float(trade_discount_pct or 0)
+            discount_pct = None if discount_pct in (None, "") else float(discount_pct)
+        except (TypeError, ValueError):
+            raise ValueError("Discount must be a number between 0 and 100.")
+        if not 0 <= trade_discount_pct < 100:
+            raise ValueError("Purchase discount must be between 0 and 99.99%.")
+        if discount_pct is not None and not 0 <= discount_pct <= 100:
+            raise ValueError("Customer discount must be between 0 and 100%.")
+        net_purchase_price = round(purchase_price * (1 - trade_discount_pct / 100), 4)
 
         created_medicine = False
         topped_up = False
@@ -1305,11 +1332,12 @@ class Database:
                     medicine_id = self.execute(
                         """INSERT INTO medicines (medicine_name, generic_name, hsn_code, gst_rate,
                                                    minimum_stock, schedule_type, requires_prescription,
-                                                   box_number)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                                                   box_number, discount_allowed)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (medicine_name, (generic_name or "").strip(), (hsn_code or "").strip(),
                          float(gst_rate), self.default_minimum_stock(), schedule_type,
-                         self.requires_prescription_for(schedule_type), (box_number or "").strip()),
+                         self.requires_prescription_for(schedule_type), (box_number or "").strip(),
+                         discount_pct or 0),
                     )
                     created_medicine = True
                     self.log_activity(user_id, "MEDICINE_ADDED", f"{medicine_name} (via {source})")
@@ -1318,6 +1346,15 @@ class Database:
             if not created_medicine and (box_number or "").strip():
                 self.execute("UPDATE medicines SET box_number = ? WHERE id = ?",
                              (box_number.strip(), medicine_id))
+            if not created_medicine:
+                med = self.get_medicine(medicine_id)
+                changes = {}
+                if discount_pct is not None and abs((med["discount_allowed"] or 0) - discount_pct) > 1e-9:
+                    changes["discount_allowed"] = discount_pct
+                if update_schedule and med["schedule_type"] != schedule_type:
+                    changes["schedule_type"] = schedule_type
+                if changes:
+                    self.update_medicine(medicine_id, user_id=user_id, **changes)
 
             existing_batch = self.batch_by_number(medicine_id, batch_number)
             if existing_batch is not None:
@@ -1333,11 +1370,11 @@ class Database:
                 batch_id = self.execute(
                     """INSERT INTO batches (medicine_id, batch_number, manufacturer, manufacture_date,
                                              expiry_date, supplier, purchase_price, selling_price, mrp,
-                                             quantity)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                                             quantity, trade_discount)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
                     (medicine_id, (batch_number or "").strip(), (manufacturer or "").strip(),
                      manufacture_date or None, expiry_date, (supplier or "").strip(),
-                     purchase_price, selling_price, mrp),
+                     net_purchase_price, selling_price, mrp, trade_discount_pct),
                 )
             self.adjust_batch_stock(batch_id, quantity, "PURCHASE", user_id=user_id)
             self.log_activity(user_id, "STOCK_UPDATED",
@@ -1532,7 +1569,7 @@ class Database:
     # GST summary, activity log, app metadata. All multi-step writes are
     # single transactions.
     # =====================================================================
-    APP_VERSION = "2.1.0"
+    APP_VERSION = "2.2.0"
 
     # ---------- app metadata ----------
     def meta_get(self, key, default=None):
@@ -1753,16 +1790,20 @@ class Database:
 
     # ---------- customers & credit ----------
     def customer_list(self, search=""):
+        """One pass over sales and payments (2.2): the old per-customer
+        subqueries took 46 s with 4,000 customers and a year of bills."""
         like = f"%{(search or '').strip()}%"
         return self.query(
-            """SELECT c.*,
-                      (SELECT COUNT(*) FROM sales s WHERE s.customer_id = c.id AND s.voided = 0) AS bills,
-                      (SELECT COALESCE(SUM(grand_total), 0) FROM sales s WHERE s.customer_id = c.id AND s.voided = 0) AS spent,
-                      (SELECT COALESCE(SUM(grand_total - amount_paid - COALESCE(points_value, 0)), 0) FROM sales s
-                        WHERE s.customer_id = c.id AND s.voided = 0 AND s.payment_status IN ('Credit','Partial'))
-                      - (SELECT COALESCE(SUM(amount), 0) FROM customer_payments p WHERE p.customer_id = c.id) AS outstanding,
-                      (SELECT MAX(created_at) FROM sales s WHERE s.customer_id = c.id) AS last_bill
-               FROM customers c
+            """WITH s AS (
+                   SELECT customer_id, COUNT(*) AS bills, SUM(grand_total) AS spent,
+                          SUM(CASE WHEN payment_status IN ('Credit','Partial')
+                                   THEN grand_total - amount_paid - COALESCE(points_value, 0) ELSE 0 END) AS owed,
+                          MAX(created_at) AS last_bill
+                   FROM sales WHERE voided = 0 AND customer_id IS NOT NULL GROUP BY customer_id),
+                 p AS (SELECT customer_id, SUM(amount) AS paid FROM customer_payments GROUP BY customer_id)
+               SELECT c.*, COALESCE(s.bills, 0) AS bills, COALESCE(s.spent, 0) AS spent,
+                      COALESCE(s.owed, 0) - COALESCE(p.paid, 0) AS outstanding, s.last_bill
+               FROM customers c LEFT JOIN s ON s.customer_id = c.id LEFT JOIN p ON p.customer_id = c.id
                WHERE c.name LIKE :q OR COALESCE(c.mobile, '') LIKE :q
                ORDER BY outstanding DESC, last_bill DESC""", {"q": like})
 
@@ -2475,3 +2516,124 @@ class Database:
             """SELECT MIN(return_number) AS first, MAX(return_number) AS last, COUNT(*) AS total
                FROM returns WHERE date(created_at, 'localtime') BETWEEN ? AND ?""", (date_from, date_to))
         return {"invoices": dict(row), "credit_notes": dict(ret)}
+
+    # =====================================================================
+    # 2.2
+    # =====================================================================
+    # ---------- profit ----------
+    def profit_report(self, date_from, date_to):
+        """Gross profit = sales value without GST minus what that stock cost
+        (the batch's purchase price, after purchase discount), net of returns.
+        Lines whose batch has no purchase price are counted in `no_cost_sales`
+        and left out of the margin, so a missing cost never shows as profit."""
+        days = self.query(
+            """SELECT date(s.created_at, 'localtime') AS d,
+                      SUM(si.total - si.tax_amount) AS sales,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN si.total - si.tax_amount ELSE 0 END) AS costed_sales,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN si.quantity * b.purchase_price ELSE 0 END) AS cost,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN 0 ELSE si.total - si.tax_amount END) AS no_cost_sales,
+                      COUNT(DISTINCT s.id) AS bills
+               FROM sale_items si JOIN sales s ON s.id = si.sale_id LEFT JOIN batches b ON b.id = si.batch_id
+               WHERE s.voided = 0 AND date(s.created_at, 'localtime') BETWEEN ? AND ?
+               GROUP BY d ORDER BY d""", (date_from, date_to))
+        rets = {r["d"]: r for r in self.query(
+            """SELECT date(r.created_at, 'localtime') AS d,
+                      SUM(ri.total - ri.tax_amount) AS sales,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN ri.quantity * b.purchase_price ELSE 0 END) AS cost,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN ri.total - ri.tax_amount ELSE 0 END) AS costed_sales
+               FROM return_items ri JOIN returns r ON r.id = ri.return_id LEFT JOIN batches b ON b.id = ri.batch_id
+               WHERE date(r.created_at, 'localtime') BETWEEN ? AND ? GROUP BY d""", (date_from, date_to))}
+        out = []
+        all_days = sorted(set([r["d"] for r in days]) | set(rets))
+        by_day = {r["d"]: r for r in days}
+        for d in all_days:
+            s, r = by_day.get(d), rets.get(d)
+            sales = (s["sales"] if s else 0) - (r["sales"] if r else 0)
+            costed = (s["costed_sales"] if s else 0) - (r["costed_sales"] if r else 0)
+            cost = (s["cost"] if s else 0) - (r["cost"] if r else 0)
+            out.append({"date": d, "bills": s["bills"] if s else 0, "sales": round(sales, 2),
+                        "cost": round(cost, 2), "profit": round(costed - cost, 2),
+                        "margin_pct": round((costed - cost) / costed * 100, 1) if costed > 0 else None,
+                        "no_cost_sales": round(s["no_cost_sales"] if s else 0, 2)})
+        return out
+
+    def profit_by_medicine(self, date_from, date_to, limit=500):
+        return self.query(
+            """SELECT m.medicine_name, SUM(si.quantity) AS qty, SUM(si.total - si.tax_amount) AS sales,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN si.quantity * b.purchase_price END) AS cost,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0
+                               THEN si.total - si.tax_amount - si.quantity * b.purchase_price END) AS profit,
+                      SUM(CASE WHEN COALESCE(b.purchase_price, 0) > 0 THEN 0 ELSE 1 END) AS uncosted_lines
+               FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN medicines m ON m.id = si.medicine_id
+               LEFT JOIN batches b ON b.id = si.batch_id
+               WHERE s.voided = 0 AND date(s.created_at, 'localtime') BETWEEN ? AND ?
+               GROUP BY m.id ORDER BY profit DESC LIMIT ?""", (date_from, date_to, limit))
+
+    def today_profit(self):
+        t = self._today()
+        rows = self.profit_report(t, t)
+        return rows[0] if rows else {"sales": 0, "cost": 0, "profit": 0, "margin_pct": None, "no_cost_sales": 0}
+
+    # ---------- purchase orders ----------
+    def last_supplier_for(self, medicine_id):
+        row = self.query_one(
+            """SELECT su.id, su.name, su.phone FROM purchase_items pi JOIN purchases p ON p.id = pi.purchase_id
+               JOIN suppliers su ON su.id = p.supplier_id
+               WHERE pi.medicine_id = ? AND COALESCE(p.cancelled, 0) = 0 ORDER BY p.id DESC LIMIT 1""", (medicine_id,))
+        if row:
+            return dict(row)
+        b = self.query_one("SELECT supplier FROM batches WHERE medicine_id = ? AND COALESCE(supplier, '') != '' "
+                           "ORDER BY id DESC LIMIT 1", (medicine_id,))
+        if b:
+            su = self.query_one("SELECT id, name, phone FROM suppliers WHERE name = ? COLLATE NOCASE", (b["supplier"],))
+            return dict(su) if su else {"id": None, "name": b["supplier"], "phone": None}
+        return None
+
+    def purchase_order_lines(self, sales_window_days=30):
+        """Reorder suggestions grouped by the supplier each medicine last came
+        from: {supplier name: {"supplier": {...}|None, "lines": [...]}}."""
+        groups = {}
+        for r in self.reorder_suggestions(sales_window_days):
+            qty = max(0, round(r["suggested_reorder_qty"] or 0))
+            if qty <= 0 and (r["current_stock"] or 0) > (r["minimum_stock"] or 0):
+                continue
+            qty = qty or max(1, int(r["minimum_stock"] or 1))
+            sup = self.last_supplier_for(r["id"]) if "id" in r.keys() else None
+            key = sup["name"] if sup else "No supplier on record"
+            g = groups.setdefault(key, {"supplier": sup, "lines": []})
+            g["lines"].append({"medicine_id": r["id"] if "id" in r.keys() else None,
+                               "medicine_name": r["medicine_name"], "qty": int(qty),
+                               "in_stock": r["current_stock"]})
+        return groups
+
+    def purchase_order_text(self, supplier_name, lines):
+        s = self.get_settings()
+        out = [f"Purchase order from {s['pharmacy_name'] or 'our pharmacy'}",
+               f"Date: {datetime.now().strftime('%d %b %Y')}", f"To: {supplier_name}", ""]
+        for i, l in enumerate(lines, 1):
+            out.append(f"{i}. {l['medicine_name']} — {l['qty']}")
+        out += ["", "Please confirm availability, rate and delivery time."]
+        if s["drug_license_number"]:
+            out.append(f"Drug licence: {s['drug_license_number']}")
+        if s["gst_number"]:
+            out.append(f"GSTIN: {s['gst_number']}")
+        if s["phone"]:
+            out.append(f"Phone: {s['phone']}")
+        return "\n".join(out)
+
+    # ---------- MRP change ----------
+    def last_mrp(self, medicine_id):
+        row = self.query_one("SELECT mrp, batch_number, created_at FROM batches WHERE medicine_id = ? AND mrp > 0 "
+                             "ORDER BY id DESC LIMIT 1", (medicine_id,))
+        return dict(row) if row else None
+
+    # ---------- database health ----------
+    def integrity_ok(self):
+        """Fast check that the database file isn't damaged (e.g. by a power
+        cut mid-write). Returns (ok, detail)."""
+        try:
+            rows = self.conn.execute("PRAGMA quick_check").fetchall()
+        except sqlite3.DatabaseError as exc:
+            return False, str(exc)
+        detail = "; ".join(r[0] for r in rows[:5])
+        return detail == "ok", detail

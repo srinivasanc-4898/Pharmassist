@@ -44,6 +44,16 @@ SCHEDULE_TONES = {"Schedule H": "warning", "Schedule H1": "danger", "Schedule X"
 NOT_SET = QDate(2000, 1, 1)
 
 
+def _pct_spin():
+    s = QDoubleSpinBox()
+    s.setRange(0, 100)
+    s.setDecimals(2)
+    s.setSuffix(" %")
+    s.setButtonSymbols(QDoubleSpinBox.NoButtons)
+    s.setAlignment(Qt.AlignRight)
+    return s
+
+
 def _money_spin():
     s = QDoubleSpinBox()
     s.setRange(0, 1_000_000)
@@ -179,6 +189,10 @@ class StockEntryWidget(QWidget):
         self.hsn_code.setPlaceholderText("e.g. 3004")
         self.box_number = QLineEdit()
         self.box_number.setPlaceholderText("Rack / box, e.g. A-12")
+        self.discount_pct = _pct_spin()
+        self.discount_pct.setToolTip("Billing gives this discount on this medicine automatically. "
+                                     "It can still be changed per bill.")
+        self.discount_pct.valueChanged.connect(self._update_margin)
 
         g = FormGrid(3)
         self.f_name = g.add(Field("Medicine name", self.medicine_name, required=True), span=2)
@@ -187,6 +201,10 @@ class StockEntryWidget(QWidget):
         self.f_gst = g.add(Field("GST %", self.gst_rate))
         self.f_hsn = g.add(Field("HSN code", self.hsn_code))
         self.f_box = g.add(Field("Box / rack no.", self.box_number, hint="Where it's kept on the shelf"))
+        cap = self.db.max_discount_for("cashier")
+        self.f_disc = g.add(Field("Customer discount %", self.discount_pct,
+                                  hint="Applied at billing automatically"
+                                       + (f" (cashiers up to {cap:g}%)" if cap < 100 else "")))
         med.body.addLayout(g)
         self.name_exists_callout = Callout("info", None, "")
         self.use_existing_btn = button("Use existing medicine", "primary", None, self._use_existing_from_name,
@@ -224,6 +242,11 @@ class StockEntryWidget(QWidget):
         self.quantity.setAlignment(Qt.AlignRight)
         self.quantity.setSuffix(" units")
         self.purchase_price = _money_spin()
+        self.trade_discount = _pct_spin()
+        self.trade_discount.setRange(0, 99.99)
+        self.trade_discount.setToolTip("The supplier's discount on the purchase price. Stock value and "
+                                       "margins use the price after this discount.")
+        self.trade_discount.valueChanged.connect(self._update_margin)
         self.mrp = _money_spin()
         self.selling_price = _money_spin()
         self.selling_price.setSpecialValueText("Same as MRP")
@@ -238,7 +261,8 @@ class StockEntryWidget(QWidget):
                                   hint="Sellable units (strips/bottles), including free units"))
         self.f_manufacturer = g2.add(Field("Manufacturer", self.manufacturer))
         self.f_supplier = g2.add(Field("Supplier", self.supplier))
-        self.f_pp = g2.add(Field("Purchase price / unit", self.purchase_price))
+        self.f_pp = g2.add(Field("Purchase price / unit", self.purchase_price, hint="Before the supplier's discount"))
+        self.f_td = g2.add(Field("Purchase discount %", self.trade_discount, hint="From the supplier, if any"))
         self.f_mrp = g2.add(Field("MRP / unit", self.mrp, required=True))
         self.f_sp = g2.add(Field("Selling price / unit", self.selling_price,
                                  hint="Leave at 0 to bill at MRP"))
@@ -443,6 +467,7 @@ class StockEntryWidget(QWidget):
         self.gst_rate.setCurrentText(f"{med['gst_rate'] or 0:g}")
         self.schedule_type.setCurrentText(med["schedule_type"] or "OTC")
         self.box_number.setText(med["box_number"] or "")
+        self.discount_pct.setValue(float(med["discount_allowed"] or 0))
         self._name_exists_row.hide()
         for f in (self.f_name,):
             f.set_error(None)
@@ -486,7 +511,10 @@ class StockEntryWidget(QWidget):
             self.expiry_date.setDate(exp)
         mfg = QDate.fromString(b["manufacture_date"] or "", "yyyy-MM-dd")
         self.manufacture_date.setDate(mfg if mfg.isValid() else NOT_SET)
-        self.purchase_price.setValue(b["purchase_price"] or 0)
+        td = float(b["trade_discount"] or 0) if "trade_discount" in b.keys() else 0.0
+        self.trade_discount.setValue(td)
+        net = float(b["purchase_price"] or 0)
+        self.purchase_price.setValue(round(net / (1 - td / 100), 2) if td else net)
         self.mrp.setValue(b["mrp"] or 0)
         self.selling_price.setValue(b["selling_price"] if (b["selling_price"] or 0) != (b["mrp"] or 0) else 0)
         self.quantity.setValue(0)
@@ -529,13 +557,45 @@ class StockEntryWidget(QWidget):
     def _update_margin(self):
         mrp = self.mrp.value()
         sp = self.selling_price.value() or mrp
-        pp = self.purchase_price.value()
+        td = self.trade_discount.value()
+        cd = self.discount_pct.value()
+        pp = round(self.purchase_price.value() * (1 - td / 100), 2)
+        sp_after = round(sp * (1 - cd / 100), 2)
+        self._update_mrp_hint()
         if sp and pp:
-            margin = (sp - pp) / sp * 100
-            self.margin_label.setText(f"Margin at selling price: {fmt_money(sp - pp)} per unit ({margin:.1f}%)")
-            self.margin_label.setStyleSheet(f"color: {Colors.DANGER};" if sp < pp else "")
+            bits = []
+            if td:
+                bits.append(f"cost after {td:g}% purchase discount {fmt_money(pp)}")
+            if cd:
+                bits.append(f"customer pays {fmt_money(sp_after)} after {cd:g}% discount")
+            margin = sp_after - pp
+            pct = margin / sp_after * 100 if sp_after else 0
+            text = (" · ".join(bits) + " · " if bits else "") + \
+                f"margin {fmt_money(margin)} per unit ({pct:.1f}%)"
+            if margin < 0:
+                text += " \u2014 sells below cost"
+            self.margin_label.setText(text[0].upper() + text[1:])
+            self.margin_label.setStyleSheet(f"color: {Colors.DANGER};" if margin < 0 else "")
         else:
             self.margin_label.setText("")
+
+    def _update_mrp_hint(self):
+        """2.2: point out when the MRP on this delivery differs from the last
+        batch, so price changes aren't missed."""
+        hint = self.f_mrp.hint if hasattr(self.f_mrp, "hint") else None
+        if hint is None:
+            return
+        last = self.db.last_mrp(self.selected_medicine_id) if (self._mode == "existing" and self.selected_medicine_id) else None
+        mrp = self.mrp.value()
+        if last and mrp > 0 and abs(mrp - last["mrp"]) >= 0.005:
+            pct = (mrp - last["mrp"]) / last["mrp"] * 100
+            hint.setText(f"MRP {'up' if pct > 0 else 'down'} {abs(pct):.1f}% from {fmt_money(last['mrp'])} "
+                         f"(batch {last['batch_number'] or '-'})")
+            hint.setStyleSheet(f"color: {Colors.WARNING if pct > 0 else Colors.INFO};")
+            hint.setVisible(True)
+        else:
+            hint.setText("")
+            hint.setVisible(False)
 
     def _validate(self):
         errors = {}
@@ -588,6 +648,8 @@ class StockEntryWidget(QWidget):
             manufacture_date=None if mfg == NOT_SET else mfg.toString("yyyy-MM-dd"),
             expiry_date=self.expiry_date.date().toString("yyyy-MM-dd"),
             purchase_price=self.purchase_price.value(),
+            trade_discount_pct=self.trade_discount.value(),
+            discount_pct=self.discount_pct.value(),
             selling_price=self.selling_price.value(),
             mrp=self.mrp.value(),
             quantity=self.quantity.value(),
@@ -648,7 +710,7 @@ class StockEntryWidget(QWidget):
         self.manufacture_date.setDate(NOT_SET)
         self.expiry_date.setDate(QDate.currentDate().addYears(2))
         self.quantity.setValue(0)
-        for w in (self.purchase_price, self.mrp, self.selling_price):
+        for w in (self.purchase_price, self.mrp, self.selling_price, self.trade_discount, self.discount_pct):
             w.setValue(0)
         for f in (self.f_name, self.f_batch, self.f_qty, self.f_mrp, self.f_sp, self.f_expiry, self.f_mfg, self.f_gst):
             f.set_error(None)
@@ -684,18 +746,23 @@ class StockEntryWidget(QWidget):
         lay.setSpacing(14)
         lay.addWidget(Callout(
             "info", "Import a distributor's stock sheet (.xlsx)",
-            "Columns can be in any order and any case: <b>Medicine Name, Batch, Expiry, Quantity, "
-            "Purchase Price, MRP, GST</b>. Dates like 31-12-2027 or 2027-12-31 both work. Existing "
-            "medicines are matched by name and get a new batch; new names are created. "
+            "Columns can be in any order and any case: <b>Medicine Name, Schedule, Manufacturer, Batch, "
+            "Expiry, Quantity, Purchase Price, Purchase Discount %, MRP, Discount %, GST</b>. Schedule takes "
+            "OTC, H, H1, X or G. Dates like 31-12-2027 or 2027-12-31 both work. Existing medicines are matched "
+            "by name; the same batch number is topped up. Start from the template so the columns are right. "
             "You'll see every row before anything is saved."))
         top = QHBoxLayout()
+        top.addWidget(button("Download template", None, "download", self._save_template,
+                             tooltip="An Excel sheet with every column, an example row and a How-to-fill sheet"))
         top.addWidget(button("Choose Excel file…", "primary", "folder", self._pick_excel))
         self.bulk_status = label("No file chosen.", "muted", wrap=True)
         top.addWidget(self.bulk_status, 1)
         lay.addLayout(top)
-        self.bulk_preview = DataTable(["Medicine", "Batch", "Expiry", "Qty", "Purchase", "MRP", "GST %", "Status"],
-                                      stretch_col=0, empty_text="Rows from the file will be previewed here.")
-        self.bulk_preview.fit_columns({1: 110, 2: 100, 3: 70, 4: 90, 5: 90, 6: 70, 7: 260})
+        self.bulk_preview = DataTable(["Medicine", "Schedule", "Manufacturer", "Batch", "Expiry", "Qty",
+                                       "Net cost", "MRP", "Disc %", "GST %", "Status"],
+                                      stretch_col=0, min_stretch=160,
+                                      empty_text="Rows from the file will be previewed here.")
+        self.bulk_preview.fit_columns({1: 100, 2: 130, 3: 90, 4: 112, 5: 60, 6: 84, 7: 76, 8: 64, 9: 60, 10: 240})
         lay.addWidget(self.bulk_preview, 1)
         row = QHBoxLayout()
         row.addStretch()
@@ -705,6 +772,21 @@ class StockEntryWidget(QWidget):
         lay.addLayout(row)
         self._pending_bulk_rows = []
         return w
+
+    def _save_template(self):
+        from pathlib import Path
+        path, _ = QFileDialog.getSaveFileName(self, "Save stock template",
+                                              str(Path.home() / "PharmAssist stock template.xlsx"),
+                                              "Excel Files (*.xlsx)")
+        if not path:
+            return
+        from utils.bulk_import import write_template
+        try:
+            write_template(path)
+        except PermissionError:
+            QMessageBox.warning(self, "Couldn't save", "That file is open in Excel. Close it and try again.")
+            return
+        toast(self, "Template saved. Fill it in, then choose it here to import.", "success")
 
     def _pick_excel(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose Excel file", "", "Excel Files (*.xlsx)")
@@ -722,13 +804,23 @@ class StockEntryWidget(QWidget):
             return
         self._pending_bulk_rows = rows
         display, statuses = [], []
+        from utils.bulk_import import mrp_changes
+        changed = mrp_changes(self.db, rows)
         for r in rows:
             status = "Ready" if r.is_valid else "Skip: " + "; ".join(r.errors)
-            display.append([r.medicine_name, r.batch_number, fmt_date(r.expiry_date) if r.expiry_date else "-",
-                            str(r.quantity), fmt_number(r.purchase_price), fmt_number(r.mrp),
-                            f"{r.gst_rate:g}", status])
-            statuses.append({7: "success" if r.is_valid else "danger"})
-        self.bulk_preview.set_rows(display, statuses=statuses, aligns={3: RIGHT, 4: RIGHT, 5: RIGHT, 6: RIGHT})
+            if r.is_valid and r.row_number in changed:
+                old, new = changed[r.row_number]
+                status = f"Ready \u00b7 MRP {'up' if new > old else 'down'} from {old:g} to {new:g}"
+            bad_sched = any(e.startswith("Schedule ") for e in r.errors)
+            sched = "?" if bad_sched else r.schedule_type
+            display.append([r.medicine_name, sched.replace("Schedule ", "Sch "), r.manufacturer or "-",
+                            r.batch_number, fmt_date(r.expiry_date) if r.expiry_date else "-", str(r.quantity),
+                            fmt_number(r.net_purchase_price), fmt_number(r.mrp),
+                            "keep" if r.discount_pct is None else f"{r.discount_pct:g}", f"{r.gst_rate:g}", status])
+            statuses.append({1: SCHEDULE_TONES.get(sched, "neutral"),
+                             10: ("warning" if r.row_number in changed else "success") if r.is_valid else "danger"})
+        self.bulk_preview.set_rows(display, statuses=statuses,
+                                   aligns={5: RIGHT, 6: RIGHT, 7: RIGHT, 8: RIGHT, 9: RIGHT})
         valid = sum(1 for r in rows if r.is_valid)
         if not rows:
             self.bulk_status.setText("No data rows found in that file.")
@@ -754,10 +846,16 @@ class StockEntryWidget(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Import failed", f"Nothing was imported.\n\n{exc}")
             return
-        toast(self, f"Imported {summary['imported']} batch(es), {summary['medicines_created']} new medicine(s), "
-                    f"{summary['skipped']} skipped", "success", 5000)
-        self.bulk_status.setText(f"Last import: {summary['imported']} imported, "
-                                 f"{summary['medicines_created']} new medicines, {summary['skipped']} skipped.")
+        failed = [r for r in self._pending_bulk_rows if r.is_valid is False and any("Import failed" in e for e in r.errors)]
+        toast(self, f"Imported {summary['imported']} row(s): {summary['medicines_created']} new medicine(s), "
+                    f"{summary['topped_up']} batch(es) topped up, {summary['skipped'] + summary['failed']} not imported",
+                    "success" if not summary["failed"] else "warning", 6000)
+        self.bulk_status.setText(
+            f"Last import: {summary['imported']} imported, {summary['medicines_created']} new medicines, "
+            f"{summary['topped_up']} topped up, {summary['skipped']} skipped"
+            + (f", {summary['failed']} refused: " + "; ".join(
+                f"row {r.row_number}: {r.errors[-1].replace('Import failed: ', '')}" for r in failed[:3])
+               if summary["failed"] else "") + ".")
         self._pending_bulk_rows = []
         self.bulk_preview.set_rows([])
         self.bulk_import_btn.setEnabled(False)

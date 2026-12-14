@@ -200,3 +200,57 @@ def last_file_backup(db):
 def file_backup_overdue(db):
     at, _ = last_file_backup(db)
     return at is None or (datetime.now() - at).days >= REMIND_AFTER_DAYS
+
+
+# ---------------------------------------------------------------- 2.2: mirror
+# The automatic daily backups above sit on the same disk as the data, so a
+# disk failure, theft or ransomware takes both. A "second copy" folder (a USB
+# drive, or a Google Drive / OneDrive folder that syncs to the cloud) gets a
+# full .pab backup automatically, one file per weekday, so the last 7 days are
+# always kept there.
+MIRROR_KEY = "mirror_backup_dir"
+
+
+def mirror_dir(db):
+    d = (db.meta_get(MIRROR_KEY) or "").strip()
+    return Path(d) if d else None
+
+
+def set_mirror_dir(db, path):
+    if path:
+        p = Path(path)
+        if not p.is_dir():
+            raise ValueError("That folder doesn't exist (is the USB drive plugged in?).")
+        probe = p / ".pharmassist_write_test"
+        try:
+            probe.write_text("ok")
+            probe.unlink()
+        except OSError:
+            raise ValueError("PharmAssist can't save files in that folder. Choose another one.")
+    db.meta_set(MIRROR_KEY, str(path or ""))
+
+
+def mirror_backup(db, when=None):
+    """Saves today's copy into the second-copy folder. Returns the path, or
+    None when no folder is set. Records success/failure for the dashboard."""
+    from datetime import datetime as _dt
+    target = mirror_dir(db)
+    if target is None:
+        return None
+    when = when or _dt.now()
+    try:
+        if not target.is_dir():
+            raise OSError(f"{target} isn't available (USB drive unplugged?)")
+        name = f"PharmAssist-auto-{when.strftime('%a')}.pab"
+        path = export_backup(target / name, db)
+        db.meta_set("mirror_last_ok", when.isoformat(timespec="seconds"))
+        db.meta_set("mirror_last_error", "")
+        return path
+    except Exception as exc:
+        db.meta_set("mirror_last_error", f"{when.strftime('%d %b %H:%M')}: {exc}")
+        raise
+
+
+def mirror_status(db):
+    """(folder or None, last_ok iso or None, last_error or '')."""
+    return mirror_dir(db), db.meta_get("mirror_last_ok") or None, db.meta_get("mirror_last_error") or ""

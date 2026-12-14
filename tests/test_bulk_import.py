@@ -115,11 +115,11 @@ def test_bulk_import_one_bad_row_does_not_lose_good_rows_around_it(db, admin_use
     path = tmp_path / "mixed.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.append(["Medicine Name", "Batch", "Expiry", "Quantity"])
+    ws.append(["Medicine Name", "Batch", "Expiry", "Quantity", "MRP"])
     future = (date.today() + timedelta(days=300)).isoformat()
-    ws.append(["Isolation Good 1", "G1", future, 50])
-    ws.append(["Isolation Good 2", "G2", future, 30])
-    ws.append(["Isolation Good 3", "G3", future, 20])
+    ws.append(["Isolation Good 1", "G1", future, 50, 10])
+    ws.append(["Isolation Good 2", "G2", future, 30, 10])
+    ws.append(["Isolation Good 3", "G3", future, 20, 10])
     wb.save(path)
 
     rows = parse_excel(path)

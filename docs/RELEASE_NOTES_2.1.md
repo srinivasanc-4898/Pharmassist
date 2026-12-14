@@ -1,4 +1,51 @@
-# PharmAssist 2.1 — release notes
+# PharmAssist 2.1 / 2.2 — release notes
+
+## 2.2.0 — assessment release (load, safety and owner features)
+
+Found by a full assessment: a load test with a year of a busy pharmacy's data
+(5,000 medicines, 4,000 customers, 58,560 bills), a static code scan, a
+security scan and a screen-by-screen review.
+
+| Area | Found | Fixed in 2.2 |
+|---|---|---|
+| Speed | Customers screen took **46 s** to open; refill check **1.9 s** (it runs on the dashboard and at billing) | 12 missing database indexes added (existing databases get them on first start); customer list rewritten as one pass: **0.05 s** and **0.02 s** |
+| Profit | No way to see what the pharmacy earned | **Reports → Profit** by day or by medicine: sales without GST minus the real cost (after purchase discount), net of returns. Stock entered without a purchase price is shown separately, never as 100% profit. Today's profit and margin on the dashboard (admins only) |
+| Backup | All backups were on the same disk as the data | **Automatic second copy** to a folder you choose (USB drive or Google Drive / OneDrive folder), one file per weekday so 7 days are kept; failures shown on the dashboard |
+| Power cuts | A damaged database wasn't detected | **Startup check**; if the data is damaged, offers to restore the newest intact automatic backup (the damaged file is kept) |
+| Idle counter | After 15 idle minutes the app **signed out and discarded any unsaved bill** | **Lock screen** instead: the same user unlocks with their password and the bill is still there; 5 wrong tries signs out. Time is set in Settings (or Never) |
+| Ordering | Reorder report couldn't place an order | **Create purchase orders**: one per supplier (the one each medicine last came from), sent on WhatsApp or copied |
+| Prices | MRP changes on a new delivery went unnoticed | Stock Entry shows "MRP up 10% from ₹110"; the Excel preview flags rows whose MRP changed |
+| Security | Scan flagged 8 dynamic SQL lines | All use fixed column lists with values passed safely; the two that put numbers into SQL now force them to be numbers |
+| Display | Backup status kept a warning icon when up to date | Status boxes now change icon and colour together |
+
+Tests: 219 automated tests (10 new) on Python 3.13 and 3.11; 105 end-to-end
+screen checks; the packaged app's self-test passes 10 of 10, including a 2.2
+check (profit, database check, second copy).
+
+
+## 2.1.1 — stock entry: schedule, manufacturer and discounts
+
+- **Excel import reads Schedule and Manufacturer.** Schedule accepts OTC, H, H1,
+  X or G (also "Sch H1", "Schedule H1"); a blank cell means OTC for a new
+  medicine and leaves an existing medicine's schedule unchanged. A value that
+  isn't a schedule is flagged in the preview and the row is skipped.
+  Manufacturer also matches "Manufacturer Name", "Mfr", "Company".
+- **Download template** on the Bulk import tab: an Excel sheet with every
+  column in order, an example row, a Schedule dropdown, 0–100 checks on the
+  discount columns and a "How to fill" sheet.
+- **Discounts at stock entry**, on screen and in Excel:
+  - *Customer discount %*: saved on the medicine and applied automatically at
+    billing (cashiers are still limited by Settings → cashier discount limit).
+  - *Purchase discount %*: the supplier's discount; the batch's cost is saved
+    after it, so margins, stock value and reports use the real cost.
+  - The margin line shows cost after the purchase discount, what the customer
+    pays after their discount, and warns when that is below cost.
+- **Excel import now uses the same checks as Stock Entry.** Rows without an MRP
+  or with zero quantity are flagged instead of creating stock that bills at
+  ₹0, and re-importing the same batch number tops it up instead of creating a
+  duplicate. The preview shows Schedule, Manufacturer, net cost and Disc %.
+- 209 automated tests (15 new).
+
 
 MedBill Pro is now **PharmAssist**. Version 2.1 fixes the gaps found in the
 2.0.2 review and adds the use cases that bring a neighbourhood pharmacy repeat

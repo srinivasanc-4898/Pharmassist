@@ -114,6 +114,10 @@ class SettingsWidget(QWidget):
                      hint="Highest line discount a cashier can give. Admin and pharmacist aren't limited."))
         self.f_upi = gb.add(Field("UPI ID", self.upi_id, hint="Prints a scan-to-pay QR on invoices"))
         gb.add(Field("Near-expiry window", self.near_expiry_days, hint="Reports \u2192 Near expiry"))
+        self.auto_lock_minutes = QSpinBox(); self.auto_lock_minutes.setRange(0, 240)
+        self.auto_lock_minutes.setSuffix(" min"); self.auto_lock_minutes.setSpecialValueText("Never")
+        gb.add(Field("Lock when idle for", self.auto_lock_minutes,
+                     hint="The screen locks; an unsaved bill is kept. Unlock with the password."))
         billing.body.addLayout(gb)
         row2.addWidget(billing, 1)
 
@@ -199,6 +203,7 @@ class SettingsWidget(QWidget):
         self.cashier_max_discount.setValue(float(s["cashier_max_discount"] or 0))
         self.upi_id.setText(s["upi_id"] or "")
         self.near_expiry_days.setValue(int(s["near_expiry_days"] or 90))
+        self.auto_lock_minutes.setValue(int(s["auto_lock_minutes"] if s["auto_lock_minutes"] is not None else 15))
         from utils.printing import printer_names
         self.printer_name.clear()
         self.printer_name.addItem("None \u2014 open the PDF and print from there", "")
@@ -280,6 +285,7 @@ class SettingsWidget(QWidget):
             low_stock_threshold=self.low_stock_threshold.value(), expiry_alert_days=self.expiry_alert_days.value(),
             round_off=1 if self.round_off.isChecked() else 0, cashier_max_discount=self.cashier_max_discount.value(),
             upi_id=upi, near_expiry_days=self.near_expiry_days.value(),
+            auto_lock_minutes=self.auto_lock_minutes.value(),
             printer_name=self.printer_name.currentData() or "", auto_print=1 if self.auto_print.isChecked() else 0,
             loyalty_enabled=1 if self.loyalty_enabled.isChecked() else 0,
             loyalty_rupees_per_point=self.loyalty_rupees_per_point.value(),

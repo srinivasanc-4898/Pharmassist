@@ -135,6 +135,11 @@ class AppController:
             try:
                 create_backup()
                 prune_old_backups(keep=14)
+                try:
+                    from utils.backup import mirror_backup
+                    mirror_backup(Database())          # second copy (USB / cloud folder), if set
+                except Exception:
+                    pass                                # shown on the dashboard and Backup screen
             except Exception:
                 pass  # best-effort -- a failed backup should never crash the app
 
@@ -181,8 +186,57 @@ def main():
                                 "PharmAssist is already running on this PC. Look for it on the taskbar.")
         sys.exit(0)
     app._instance_lock = lock  # keep it held until exit
+    _check_database_health()
     controller = AppController()  # noqa: F841 -- keeps windows alive
     sys.exit(app.exec())
+
+
+def _check_database_health():
+    """2.2: a power cut in the middle of a write can, rarely, damage the
+    database file. Check it before anything else opens it and, if it's
+    damaged, offer to go back to the newest automatic backup that is intact
+    (the damaged file is kept as a safety copy)."""
+    import sqlite3
+    from db import DB_PATH
+    if not DB_PATH.exists():
+        return
+    try:
+        con = sqlite3.connect(str(DB_PATH))
+        try:
+            result = "; ".join(r[0] for r in con.execute("PRAGMA quick_check").fetchall()[:3])
+        finally:
+            con.close()
+        if result == "ok":
+            return
+    except sqlite3.DatabaseError as exc:
+        result = str(exc)
+    from PySide6.QtWidgets import QMessageBox
+    from utils.backup import list_backups, inspect_backup, restore_backup
+    good = None
+    for b in list_backups():
+        try:
+            inspect_backup(b)
+            good = b
+            break
+        except Exception:
+            continue
+    if good is None:
+        QMessageBox.critical(None, "PharmAssist data is damaged",
+                             "The PharmAssist database on this PC is damaged and no intact automatic backup was "
+                             "found.\n\nIf you have a backup file (.pab) on a USB drive, sign in and use Backup & "
+                             f"restore \u2192 Restore from a backup file.\n\nDetail: {result}")
+        return
+    from datetime import datetime
+    when = datetime.fromtimestamp(good.stat().st_mtime).strftime("%d %b %Y, %I:%M %p")
+    choice = QMessageBox.question(
+        None, "PharmAssist data is damaged",
+        "The PharmAssist database looks damaged, probably from a power cut while it was saving.\n\n"
+        f"Restore the latest automatic backup from {when}? Bills and stock entered after that time will need "
+        "to be entered again. The damaged file is kept as a safety copy.\n\n"
+        "Choose No to try opening it anyway.")
+    if choice == QMessageBox.Yes:
+        restore_backup(good)
+        QMessageBox.information(None, "Backup restored", f"Your data has been restored to {when}.")
 
 
 if __name__ == "__main__":

@@ -141,6 +141,23 @@ def run_self_test(report_path=None):
         assert len(code) == 14
         return f"reprint+UPI QR, accountant workbook, QtPdf ok ({len(printer_names())} printers), Tamil, recovery code"
 
+    def t_v22():
+        d = state["db"]
+        t = date.today().isoformat()
+        p = d.profit_report(t, t)
+        assert p and p[0]["sales"] > 0, "no profit row for today's test sale"
+        ok, detail = d.integrity_ok()
+        assert ok, detail
+        d.purchase_order_lines()
+        from utils.backup import mirror_backup, set_mirror_dir
+        m = os.path.join(tmp, "second_copy")
+        os.makedirs(m, exist_ok=True)
+        set_mirror_dir(d, m)
+        mirror_backup(d)
+        set_mirror_dir(d, "")
+        assert any(f.endswith(".pab") for f in os.listdir(m))
+        return f"profit {p[0]['profit']:.2f} on {p[0]['sales']:.2f}, database check ok, second copy saved"
+
     def t_backup():
         from utils.backup import create_backup, export_backup, inspect_backup, restore_from_file
         d = state["db"]
@@ -159,7 +176,8 @@ def run_self_test(report_path=None):
 
     for name, fn in (("paths & assets", t_paths), ("database", t_db), ("stock & purchases", t_stock),
                      ("NLEM catalogue", t_nlem), ("icons", t_icons), ("all screens", t_screens),
-                     ("billing sale", t_sale), ("2.1 features", t_v21), ("backup/restore", t_backup)):
+                     ("billing sale", t_sale), ("2.1 features", t_v21), ("2.2 features", t_v22),
+                     ("backup/restore", t_backup)):
         check(name, fn)
 
     if "win" in state:

@@ -115,6 +115,20 @@ class BackupWidget(QWidget):
         row.addWidget(restore, 1)
         body.addLayout(row)
 
+        mirror = Card("Automatic second copy (recommended)",
+                      "Every day PharmAssist also saves a full backup into a folder you choose: a USB drive "
+                      "left plugged in, or a Google Drive / OneDrive folder that syncs to the cloud. One file per "
+                      "weekday, so the last 7 days are always there.", icon_name="backup")
+        self.mirror_label = label("", "muted", wrap=True)
+        self.mirror_label.setTextFormat(Qt.RichText)
+        self.mirror_label.setMinimumHeight(58)
+        mirror.body.addWidget(self.mirror_label)
+        self.mirror_now_btn = button("Save a copy now", None, "backup", self.mirror_now)
+        self.mirror_off_btn = button("Turn off", "ghost", "x", self.mirror_off)
+        mirror.body.addLayout(hbox(button("Choose folder…", "primary", "folder", self.choose_mirror),
+                                   self.mirror_now_btn, self.mirror_off_btn, None))
+        body.addWidget(mirror)
+
         auto = Card("Automatic backups on this PC",
                     "Made at login, every 24 hours and when you close PharmAssist. The latest 14 are kept, plus a "
                     "safety copy before every restore. They protect against mistakes, not against losing the PC.",
@@ -139,21 +153,31 @@ class BackupWidget(QWidget):
     def refresh(self):
         at, path = last_file_backup(self.db)
         if at is None:
-            self.status.setProperty("tone", "warning")
+            self.status.set_tone("warning")
             self.status.title_label.setText("No backup file saved yet")
             self.status.set_text("If this PC is lost, damaged or replaced, your data can only be recovered from a "
                                  "backup file. Save one now to a USB drive.")
         elif file_backup_overdue(self.db):
-            self.status.setProperty("tone", "warning")
+            self.status.set_tone("warning")
             self.status.title_label.setText(f"Last backup file is {(datetime.now() - at).days} days old")
             self.status.set_text(f"Saved {at.strftime('%d %b %Y, %I:%M %p')} to {path}. Save a fresh one — "
                                  f"once a week at least.")
         else:
-            self.status.setProperty("tone", "primary")
+            self.status.set_tone("primary")
             self.status.title_label.setText("Backup file is up to date")
             self.status.set_text(f"Last saved {at.strftime('%d %b %Y, %I:%M %p')} to {path}.")
-        self.status.style().unpolish(self.status)
-        self.status.style().polish(self.status)
+
+        folder, ok_at, err = bk.mirror_status(self.db)
+        if folder is None:
+            self.mirror_label.setText("<b>Off.</b> Choose a folder to turn it on.")
+        else:
+            when = datetime.fromisoformat(ok_at).strftime("%d %b %Y, %I:%M %p") if ok_at else "not yet"
+            txt = f"<b>On</b> \u2014 saving to {folder}<br>Last copy: {when}"
+            if err:
+                txt += f"<br><span style='color:{Colors.DANGER};'>Last attempt failed: {err}</span>"
+            self.mirror_label.setText(txt)
+        self.mirror_now_btn.setEnabled(folder is not None)
+        self.mirror_off_btn.setEnabled(folder is not None)
 
         files = bk.automatic_backups()
         self.auto_table.set_rows(
@@ -163,6 +187,36 @@ class BackupWidget(QWidget):
             keys=[str(f) for f in files], aligns={2: RIGHT})
         size_kb = DB_PATH.stat().st_size // 1024 if DB_PATH.exists() else 0
         self.where.setText(f"Data folder: {app_data_dir()}  ·  database {size_kb} KB")
+
+    # ------------------------------------------------------------ second copy
+    def choose_mirror(self):
+        start = str(bk.mirror_dir(self.db) or Path.home())
+        path = QFileDialog.getExistingDirectory(self, "Folder for the automatic second copy", start)
+        if not path:
+            return
+        try:
+            bk.set_mirror_dir(self.db, path)
+            bk.mirror_backup(self.db)
+        except Exception as exc:
+            QMessageBox.warning(self, "Couldn't use that folder", str(exc))
+            self.refresh()
+            return
+        toast(self, "Second copy turned on and saved", "success")
+        self.refresh()
+
+    def mirror_now(self):
+        try:
+            bk.mirror_backup(self.db)
+        except Exception as exc:
+            QMessageBox.warning(self, "Copy not saved", str(exc))
+        else:
+            toast(self, "Copy saved", "success")
+        self.refresh()
+
+    def mirror_off(self):
+        bk.set_mirror_dir(self.db, "")
+        self.db.meta_set("mirror_last_error", "")
+        self.refresh()
 
     # ------------------------------------------------------------ actions
     def save_backup(self):

@@ -1,7 +1,7 @@
 ; PharmAssist - Windows installer (Inno Setup 6)
 ; Built by .github/workflows/build-windows.yml, or by hand on Windows:
 ;   pyinstaller build.spec
-;   iscc /DAppVersion=2.1.0 installer\PharmAssist.iss
+;   iscc /DAppVersion=2.2.0 installer\PharmAssist.iss
 ; Output: installer\Output\PharmAssist-Setup-<version>.exe
 ;
 ; Same AppId as the earlier MedBill Pro installer, so this upgrades it in place.
@@ -9,7 +9,7 @@
 ; is NEVER removed by uninstalling or upgrading.
 
 #ifndef AppVersion
-  #define AppVersion "2.1.0"
+  #define AppVersion "2.2.0"
 #endif
 
 [Setup]

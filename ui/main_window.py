@@ -385,8 +385,33 @@ class MainWindow(QMainWindow):
             self._last_activity = time.time()
         return False
 
+    def _idle_limit_seconds(self):
+        try:
+            minutes = int(Database().setting("auto_lock_minutes", 15) or 0)
+        except Exception:
+            minutes = 15
+        return minutes * 60
+
     def _check_idle_timeout(self):
-        if time.time() - self._last_activity >= self.IDLE_TIMEOUT_SECONDS:
+        limit = self._idle_limit_seconds()
+        if limit <= 0 or getattr(self, "_locked", False):
+            return
+        if time.time() - self._last_activity >= limit:
+            self.lock()
+
+    def lock(self):
+        """2.2: lock instead of signing out, so an unsaved bill isn't lost."""
+        from ui.lock_screen import LockDialog
+        self._locked = True
+        try:
+            Database().log_activity(CurrentUser.id(), "SCREEN_LOCKED", "idle")
+            dlg = LockDialog(self, Database(), max(1, self._idle_limit_seconds() // 60))
+            dlg.exec()
+        finally:
+            self._locked = False
+            self._last_activity = time.time()
+        if dlg.signed_out:
+            self._closing_for_logout = True
             self._logout()
 
     def _has_unsaved_bill(self):

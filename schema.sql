@@ -433,3 +433,18 @@ CREATE TABLE IF NOT EXISTS loyalty_ledger (
     created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON loyalty_ledger(customer_id);
+
+-- 2.2: indexes found missing by a load test with a year of data (58k bills,
+-- 4k customers). Without them the Customers screen took 46 s to open and the
+-- refill check ~2 s. CREATE INDEX IF NOT EXISTS also upgrades existing databases.
+CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_id);
+CREATE INDEX IF NOT EXISTS idx_sale_items_medicine ON sale_items(medicine_id);
+CREATE INDEX IF NOT EXISTS idx_sale_items_batch ON sale_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_inventory_log_batch ON inventory_log(batch_id);
+CREATE INDEX IF NOT EXISTS idx_return_items_return ON return_items(return_id);
+CREATE INDEX IF NOT EXISTS idx_return_items_sale_item ON return_items(sale_item_id);
+CREATE INDEX IF NOT EXISTS idx_purchase_items_purchase ON purchase_items(purchase_id);
+CREATE INDEX IF NOT EXISTS idx_purchase_items_batch ON purchase_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_loyalty_sale ON loyalty_ledger(sale_id);
+CREATE INDEX IF NOT EXISTS idx_rx_images_customer ON prescription_images(customer_id);
+CREATE INDEX IF NOT EXISTS idx_refill_plans_active ON refill_plans(active, customer_id);
